@@ -1,6 +1,14 @@
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, TextFormat};
-use image::{imageops::FilterType, DynamicImage};
-use std::{path::PathBuf, sync::Arc};
+use image::{imageops::FilterType, DynamicImage, RgbImage};
+use std::{
+    io::Read,
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::{
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
+};
 
 const CHARSETS: [(&str, &str); 4] = [
     ("Classic", " .:-=+*#%@"),
@@ -9,8 +17,104 @@ const CHARSETS: [(&str, &str); 4] = [
     ("Simple", " .oO@"),
 ];
 
+const VIDEO_EXTS: [&str; 8] = ["mp4", "mkv", "avi", "mov", "webm", "m4v", "flv", "gif"];
+const FPS: f32 = 15.0; // playback / decode frame rate
+const MAX_DECODE_W: u32 = 480; // frames are decoded at most this wide
+const MAX_FRAMES: usize = 1800; // ~2 minutes at 15 fps
+
+// ---------------------------------------------------------------- video ----
+
+enum Msg {
+    Frame(RgbImage),
+    Done,
+    Error(String),
+}
+
+struct Video {
+    frames: Vec<RgbImage>,
+    rx: Receiver<Msg>,
+    decoding: bool,
+    playing: bool,
+    looping: bool,
+    pos: f32,
+    shown: Option<usize>,
+}
+
+fn probe(path: &PathBuf) -> Result<(u32, u32), String> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v", "error", "-select_streams", "v:0", "-show_entries",
+            "stream=width,height", "-of", "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("ffprobe not found ({e}). Install FFmpeg and add it to PATH."))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().next().unwrap_or("");
+    let mut it = line.trim().split(',');
+    let w = it.next().and_then(|v| v.trim().parse::<u32>().ok());
+    let h = it.next().and_then(|v| v.trim().parse::<u32>().ok());
+    match (w, h) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => Ok((w, h)),
+        _ => Err("Could not read video size (is this a valid video file?)".into()),
+    }
+}
+
+fn spawn_decoder(path: PathBuf, w: u32, h: u32, tx: Sender<Msg>, ctx: egui::Context) {
+    std::thread::spawn(move || {
+        let vf = format!("fps={FPS},scale={w}:{h}:flags=lanczos");
+        let child = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .arg("-vf")
+            .arg(&vf)
+            .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let mut child = match child {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx.send(Msg::Error(format!(
+                    "ffmpeg not found ({e}). Install FFmpeg and add it to PATH."
+                )));
+                ctx.request_repaint();
+                return;
+            }
+        };
+        let mut stdout = child.stdout.take().unwrap();
+        let size = (w * h * 3) as usize;
+        let mut count = 0;
+        loop {
+            let mut buf = vec![0u8; size];
+            if stdout.read_exact(&mut buf).is_err() {
+                break;
+            }
+            let Some(img) = RgbImage::from_raw(w, h, buf) else { break };
+            if tx.send(Msg::Frame(img)).is_err() {
+                // a new file was opened; stop decoding this one
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            ctx.request_repaint();
+            count += 1;
+            if count >= MAX_FRAMES {
+                let _ = child.kill();
+                break;
+            }
+        }
+        let _ = child.wait();
+        let _ = tx.send(Msg::Done);
+        ctx.request_repaint();
+    });
+}
+
+// ------------------------------------------------------------------ app ----
+
 struct App {
     source: Option<DynamicImage>,
+    video: Option<Video>,
     file_name: String,
     width: u32,
     contrast: f32,
@@ -23,11 +127,9 @@ struct App {
     charset: usize,
     char_aspect: f32,
     font_size: f32,
-    // converted output
     cells: Vec<(char, [u8; 3])>,
     cols: usize,
     ascii: String,
-    // cached rendering
     galley: Option<Arc<egui::Galley>>,
     dirty: bool,
     galley_dirty: bool,
@@ -38,6 +140,7 @@ impl Default for App {
     fn default() -> Self {
         Self {
             source: None,
+            video: None,
             file_name: String::new(),
             width: 160,
             contrast: 1.0,
@@ -56,7 +159,7 @@ impl Default for App {
             galley: None,
             dirty: false,
             galley_dirty: false,
-            status: "Open an image or drop one onto the window.".into(),
+            status: "Open an image or video, or drop one onto the window.".into(),
         }
     }
 }
@@ -66,19 +169,57 @@ fn quantize(c: [u8; 3]) -> [u8; 3] {
 }
 
 impl App {
-    fn load(&mut self, path: PathBuf) {
-        match image::open(&path) {
-            Ok(img) => {
-                self.file_name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                self.status = format!("Loaded {} ({}x{})", self.file_name, img.width(), img.height());
-                self.source = Some(img);
-                self.dirty = true;
+    fn load(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        self.file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        if VIDEO_EXTS.contains(&ext.as_str()) {
+            self.load_video(path, ctx);
+        } else {
+            match image::open(&path) {
+                Ok(img) => {
+                    self.video = None; // stops any running decoder
+                    self.status =
+                        format!("Loaded {} ({}x{})", self.file_name, img.width(), img.height());
+                    self.source = Some(img);
+                    self.dirty = true;
+                }
+                Err(e) => self.status = format!("Could not open image: {e}"),
             }
-            Err(e) => self.status = format!("Could not open image: {e}"),
         }
+    }
+
+    fn load_video(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let (vw, vh) = match probe(&path) {
+            Ok(x) => x,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        let w = (vw.min(MAX_DECODE_W) & !1).max(2);
+        let h = (((vh as f32 * w as f32 / vw as f32).round() as u32) & !1).max(2);
+
+        let (tx, rx) = mpsc::channel();
+        spawn_decoder(path, w, h, tx, ctx.clone());
+
+        self.video = Some(Video {
+            frames: Vec::new(),
+            rx,
+            decoding: true,
+            playing: true,
+            looping: true,
+            pos: 0.0,
+            shown: None,
+        });
+        self.source = None;
+        self.status = format!("Decoding {} ({}x{}, {} fps)…", self.file_name, vw, vh, FPS);
     }
 
     fn convert(&mut self) {
@@ -90,7 +231,6 @@ impl App {
         let ratio = img.height() as f32 / img.width() as f32;
         let h = ((w as f32 * ratio) / self.char_aspect).round().max(1.0) as u32;
 
-        // High-quality downscale, then sharpen edges
         let mut small = img.resize_exact(w, h, FilterType::Lanczos3);
         if self.sharpen > 0.0 {
             small = small.unsharpen(self.sharpen, 0);
@@ -102,7 +242,6 @@ impl App {
             .map(|p| (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0)
             .collect();
 
-        // Auto-contrast: stretch 1st..99th percentile to full range
         let (lo, hi) = if self.auto_contrast && lumas.len() > 10 {
             let mut sorted = lumas.clone();
             sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -128,7 +267,6 @@ impl App {
                     v = 1.0 - v;
                 }
                 let ch = chars[(v * (n - 1) as f32).round() as usize];
-
                 let boost = |c: u8| -> u8 {
                     ((c as f32 / 255.0).powf(1.0 / boost_amt).clamp(0.0, 1.0) * 255.0) as u8
                 };
@@ -191,7 +329,10 @@ impl App {
         for row in self.cells.chunks(self.cols.max(1)) {
             for &(ch, c) in row {
                 if self.use_color {
-                    s.push_str(&format!("<span style=\"color:#{:02x}{:02x}{:02x}\">{}</span>", c[0], c[1], c[2], esc(ch)));
+                    s.push_str(&format!(
+                        "<span style=\"color:#{:02x}{:02x}{:02x}\">{}</span>",
+                        c[0], c[1], c[2], esc(ch)
+                    ));
                 } else {
                     s.push_str(&esc(ch));
                 }
@@ -207,23 +348,91 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let dropped = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()));
         if let Some(path) = dropped {
-            self.load(path);
+            self.load(path, ctx);
         }
 
-        egui::SidePanel::left("controls").min_width(240.0).show(ctx, |ui| {
+        // ---- video: receive decoded frames, advance playback ----
+        if let Some(v) = &mut self.video {
+            while let Ok(m) = v.rx.try_recv() {
+                match m {
+                    Msg::Frame(f) => v.frames.push(f),
+                    Msg::Done => {
+                        v.decoding = false;
+                        self.status = format!("{}: {} frames ready", self.file_name, v.frames.len());
+                    }
+                    Msg::Error(e) => {
+                        v.decoding = false;
+                        self.status = e;
+                    }
+                }
+            }
+            if v.playing && !v.frames.is_empty() {
+                let dt = ctx.input(|i| i.unstable_dt).min(0.1);
+                v.pos += dt * FPS;
+                let len = v.frames.len() as f32;
+                if v.pos >= len {
+                    if v.decoding {
+                        v.pos = len - 1.0; // wait for more frames
+                    } else if v.looping {
+                        v.pos = 0.0;
+                    } else {
+                        v.pos = len - 1.0;
+                        v.playing = false;
+                    }
+                }
+                ctx.request_repaint();
+            }
+            if !v.frames.is_empty() {
+                let idx = (v.pos as usize).min(v.frames.len() - 1);
+                if v.shown != Some(idx) {
+                    v.shown = Some(idx);
+                    self.source = Some(DynamicImage::ImageRgb8(v.frames[idx].clone()));
+                    self.dirty = true;
+                }
+            }
+        }
+
+        egui::SidePanel::left("controls").min_width(250.0).show(ctx, |ui| {
             ui.heading("ASCII Converter");
             ui.add_space(6.0);
 
-            if ui.button("📂 Open image…").clicked() {
+            if ui.button("📂 Open image or video…").clicked() {
+                let mut exts = vec!["png", "jpg", "jpeg", "bmp", "webp", "tiff"];
+                exts.extend(VIDEO_EXTS);
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tiff"])
+                    .add_filter("Images & videos", &exts)
                     .pick_file()
                 {
-                    self.load(path);
+                    self.load(path, ctx);
                 }
             }
             if !self.file_name.is_empty() {
                 ui.label(&self.file_name);
+            }
+
+            // ---- video controls ----
+            if let Some(v) = &mut self.video {
+                ui.separator();
+                ui.label("🎬 Video");
+                ui.horizontal(|ui| {
+                    let label = if v.playing { "⏸ Pause" } else { "▶ Play" };
+                    if ui.button(label).clicked() {
+                        if !v.playing && !v.decoding && v.pos >= v.frames.len().saturating_sub(1) as f32 {
+                            v.pos = 0.0;
+                        }
+                        v.playing = !v.playing;
+                    }
+                    ui.checkbox(&mut v.looping, "Loop");
+                });
+                if v.frames.len() > 1 {
+                    let max = (v.frames.len() - 1) as f32;
+                    ui.add(egui::Slider::new(&mut v.pos, 0.0..=max).show_value(false).text("Position"));
+                }
+                ui.label(format!(
+                    "{} frames{}",
+                    v.frames.len(),
+                    if v.decoding { " (decoding…)" } else { "" }
+                ));
             }
 
             ui.separator();
@@ -265,11 +474,11 @@ impl eframe::App for App {
 
             ui.separator();
             ui.add_enabled_ui(!self.ascii.is_empty(), |ui| {
-                if ui.button("📋 Copy text").clicked() {
+                if ui.button("📋 Copy text (current frame)").clicked() {
                     ctx.copy_text(self.ascii.clone());
                     self.status = "Copied to clipboard.".into();
                 }
-                if ui.button("💾 Save as .txt…").clicked() {
+                if ui.button("💾 Save frame as .txt…").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("Text", &["txt"])
                         .set_file_name("ascii.txt")
@@ -281,7 +490,7 @@ impl eframe::App for App {
                         };
                     }
                 }
-                if ui.button("🌈 Save as .html (colour)…").clicked() {
+                if ui.button("🌈 Save frame as .html (colour)…").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("HTML", &["html"])
                         .set_file_name("ascii.html")
