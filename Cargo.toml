@@ -1,12 +1,17 @@
 [package]
-name = "ascii-gui"
-version = "0.1.0"
+name = "ascii-converter"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
+# eframe/egui are pinned: the code uses the 0.29 / 0.30 API
+# (ctx.fonts(|f| ...), ctx.copy_text, the Result-returning app creator).
 eframe = "0.29"
 image = "0.25"
 rfd = "0.15"
+ab_glyph = "0.2"
+flate2 = "1"
+base64 = "0.22"
 
 [profile.release]
 opt-level = 3
